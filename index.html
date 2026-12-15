@@ -215,6 +215,9 @@ function wakeAudio(){
   return AC;
 }
 const tick=ms=>new Promise(r=>setTimeout(r,ms));
+/* 手機上「手指按下」不算使用者動作，放開或點一下才算。所以任何一次點擊都順便喚醒錄音，
+   之後按住說話就不會錄到空白。 */
+for(const ev of ["pointerup","touchend","click","keydown"])document.addEventListener(ev,wakeAudio,{capture:true,passive:true});
 class Mic{
   async open(){
     if(!window.isSecureContext||!navigator.mediaDevices)throw new Error("這個網頁要放在 https 網址才能使用麥克風。");
@@ -243,7 +246,7 @@ class Mic{
       this.lastChunk=Date.now();
     }catch(e){
       this.close();
-      throw new Error(e.message==="RETRY"?"錄音還沒準備好，請再按住一次。":"無法啟動錄音，請改用最新版 Chrome 開啟。");
+      throw new Error(e.message==="RETRY"?"錄音已準備好，請再按住說話一次。":"無法啟動錄音，請改用最新版 Chrome 開啟。");
     }
     return this;
   }
@@ -254,7 +257,6 @@ class Mic{
     if(this.node&&this.node.port)this.node.port.onmessage=null;
     this.stream&&this.stream.getTracks().forEach(t=>t.stop());
     this.stream=this.src=this.node=this.mute=null;
-    if(AC&&AC.state==="running")AC.suspend().catch(()=>{});
   }
 }
 class Down{   /* 降取樣到 16 kHz：每格取平均，兼做簡單的防混疊 */
