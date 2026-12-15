@@ -181,9 +181,9 @@ function apiError(status,msg){
   else t="Google 回報錯誤（"+status+"）："+m.slice(0,160);
   const e=new Error(t);e.status=status;e.raw=m;return e;
 }
-async function call(path,body){
+async function call(path,body,ms=30000){
   let r;
-  const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),30000);
+  const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),ms);
   try{r=await fetch(API+path,{method:body?"POST":"GET",signal:ac.signal,headers:{"x-goog-api-key":S.key,...(body?{"Content-Type":"application/json"}:{})},body:body&&JSON.stringify(body)});
     const j=await r.json().catch(()=>({}));
     if(!r.ok)throw apiError(r.status,j.error&&j.error.message);
@@ -229,7 +229,13 @@ class Mic{
       if(ctx.state!=="running"){await Promise.race([ctx.resume(),tick(1500)])}
       if(ctx.state!=="running"){this.close();throw new Error("RETRY")}
       /* 用裝置原生取樣率錄音，再自己降到 16 kHz */
-      const down=new Down(ctx.sampleRate),feed=c=>{this.lastChunk=Date.now();const o=down.push(c);o.length&&this.onchunk&&this.onchunk(o)};
+      this.pre=[];this.preN=0;this.got=0;
+      const down=new Down(ctx.sampleRate),feed=c=>{
+        this.lastChunk=Date.now();this.got++;const o=down.push(c);if(!o.length)return;
+        if(this.onchunk){this.onchunk(o);return}
+        this.pre.push(o);this.preN+=o.length;                 /* 保留最近約 0.4 秒，按下前的聲音也收得到 */
+        while(this.preN-this.pre[0].length>6400){this.preN-=this.pre.shift().length}
+      };
       this.mute=ctx.createGain();this.mute.gain.value=0;
       this.src=ctx.createMediaStreamSource(this.stream);
       if(ctx.audioWorklet){
@@ -244,12 +250,16 @@ class Mic{
       }
       this.src.connect(this.node).connect(this.mute).connect(ctx.destination);
       this.lastChunk=Date.now();
+      /* 等麥克風真的開始送聲音（Android 剛開麥克風常要 0.5～1 秒） */
+      for(let t=0;t<30&&!this.got;t++)await tick(100);
+      if(!this.got)throw new Error("RETRY");
     }catch(e){
       this.close();
       throw new Error(e.message==="RETRY"?"錄音已準備好，請再按住說話一次。":"無法啟動錄音，請改用最新版 Chrome 開啟。");
     }
     return this;
   }
+  takePre(){const p=this.pre||[];this.pre=[];this.preN=0;return p}
   get live(){return !!this.stream&&this.stream.getTracks().every(t=>t.readyState==="live")&&this.ctx&&this.ctx.state==="running"&&Date.now()-this.lastChunk<2000}
   close(){
     this.onchunk=null;
@@ -357,7 +367,7 @@ async function press(side){
   let m;
   try{m=await readyMic()}catch(e){held=null;toast(e.message);return}
   if(held!==side){toast("麥克風已準備好，請再按住說話。",3000);parkMic();return}
-  const r=rec={side,chunks:[],t0:Date.now()};
+  const r=rec={side,chunks:m.takePre(),t0:Date.now()};
   m.onchunk=c=>r.chunks.push(c);
   r.max=setTimeout(()=>release(side),60000);
   navigator.vibrate&&navigator.vibrate(25);
@@ -374,7 +384,7 @@ function release(side){
     let peak=0;for(let i=0;i<pcm.length;i+=4)peak=Math.max(peak,Math.abs(pcm[i]));
     const heldMs=Date.now()-r.t0-250;
     if(heldMs<500){buttons();toast("按得太短了，請按住按鈕，說完再放開。",3000);return}
-    if(pcm.length<16000*.3){if(mic){mic.close();mic=null}buttons();toast("按住時沒有收到麥克風的聲音。請再按住試一次；若仍不行，請到瀏覽器的網站設定確認麥克風已允許。",5000);return}
+    if(pcm.length<16000*.3){buttons();toast("按住時沒有收到麥克風的聲音。請再按住試一次；若仍不行，請到瀏覽器的網站設定確認麥克風已允許。",5000);return}
     if(peak<250){buttons();toast("沒有收到聲音，請靠近一點再說一次。",4000);return}
     busy=true;buttons();
     const from=S[side],to=S[other(side)];
@@ -407,8 +417,8 @@ async function translate(pcm,from,to){
       ...(noThink?{}:{thinkingConfig:{thinkingLevel:"low"}})}
   });
   const run=async k=>{
-    try{return await call(model(k)+":generateContent",body())}
-    catch(e){if(e.status===400&&/think/i.test(e.raw)&&!noThink){noThink=true;return call(model(k)+":generateContent",body())}throw e}
+    try{return await call(model(k)+":generateContent",body(),15000)}
+    catch(e){if(e.status===400&&/think/i.test(e.raw)&&!noThink){noThink=true;return call(model(k)+":generateContent",body(),15000)}throw e}
   };
   let j;
   try{j=await run(S.quality)}
