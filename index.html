@@ -221,7 +221,7 @@ const tick=ms=>new Promise(r=>setTimeout(r,ms));
    之後按住說話就不會錄到空白。 */
 for(const ev of ["pointerup","touchend","click","keydown"])document.addEventListener(ev,wakeAudio,{capture:true,passive:true});
 class Mic{
-  async open(){
+  async open(waitMs=3000){
     if(!window.isSecureContext||!navigator.mediaDevices)throw new Error("這個網頁要放在 https 網址才能使用麥克風。");
     try{this.stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}})}
     catch(e){throw new Error(e.name==="NotAllowedError"?"麥克風未獲允許。請在瀏覽器的網站設定中開啟麥克風。":"找不到可用的麥克風，或正被其他程式使用。")}
@@ -253,7 +253,7 @@ class Mic{
       this.src.connect(this.node).connect(this.mute).connect(ctx.destination);
       this.lastChunk=Date.now();
       /* 等麥克風真的開始送聲音（Android 剛開麥克風常要 0.5～1 秒） */
-      for(let t=0;t<30&&!this.got;t++)await tick(100);
+      for(let t=0;t<waitMs/100&&!this.got;t++)await tick(100);
       if(!this.got)throw new Error("RETRY");
     }catch(e){
       this.close();
@@ -481,14 +481,15 @@ function connect(){
   const ws=me.ws=new WebSocket("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key="+encodeURIComponent(S.key));
   ws.binaryType="arraybuffer";
   let ready=false,fall;
-  const go=()=>{if(ready||L!==me||me.ws!==ws)return;ready=true;clearTimeout(fall);me.ready=true;me.variantTried=true;me.okAt=Date.now();store.set("variant",variant)};
-  ws.onopen=()=>{ws.send(JSON.stringify(setupMsg()));fall=setTimeout(go,5000)};
+  const go=sure=>{if(ready||L!==me||me.ws!==ws)return;ready=true;clearTimeout(fall);me.ready=true;me.okAt=Date.now();mark("連上 Google");if(sure){me.variantOK=true;store.set("variant",variant)}};
+  ws.onopen=()=>{ws.send(JSON.stringify(setupMsg()));fall=setTimeout(()=>go(false),3000)};
   ws.onmessage=e=>{
     if(L!==me)return;
     let m;try{m=JSON.parse(typeof e.data==="string"?e.data:new TextDecoder().decode(e.data))}catch{return}
-    if(m.setupComplete)go();
+    if(m.setupComplete)go(true);
     if(m.goAway)ws.close();
     const c=m.serverContent;if(!c)return;
+    if(!me.heard&&(c.inputTranscription||c.outputTranscription)){me.heard=true;mark("第一段字幕")}
     if(c.inputTranscription)feed("src",c.inputTranscription.text);
     if(c.outputTranscription)feed("dst",c.outputTranscription.text);
     for(const p of (c.modelTurn&&c.modelTurn.parts)||[])if(p.inlineData)playPCM(p.inlineData.data);
@@ -500,13 +501,16 @@ function connect(){
     const why=e.reason||"";
     if(/api key/i.test(why)){stopListen();toast("金鑰無效，請到「設定」重新貼上。");return}
     if(/quota|exhausted|billing/i.test(why)){stopListen();toast("已達 Google 的用量上限，請稍後再試，或到 AI Studio 查看額度。");return}
-    if(!ready&&!me.variantTried&&e.code===1007){me.variantTried=true;variant=variant?0:1;connect();return}
+    if(e.code===1007&&!me.variantOK&&(me.flips||0)<2){me.flips=(me.flips||0)+1;variant=variant?0:1;store.set("variant",variant);mark("換連線格式");connect();return}
+    mark("斷線 "+e.code);
     if(me.okAt&&Date.now()-me.okAt>20000)me.tries=0;      /* 正常的連線時間到，直接接續 */
     if(me.tries++<4){status("重新連線中…");setTimeout(()=>{if(L===me)connect()},500*me.tries);return}
     stopListen();toast("即時翻譯連線中斷。"+(why?"Google 回報："+why.slice(0,160):"請檢查網路後再開始。"),10000);
   };
 }
 function status(t){$("status").textContent=t}
+/* 記錄各步驟花了幾秒，停止後顯示，方便找出慢在哪裡 */
+function mark(what){if(L){L.marks=L.marks||[];L.marks.push(what+" "+((Date.now()-L.t0)/1000).toFixed(1)+" 秒")}}
 let wake=null;
 async function keepAwake(){try{wake=await navigator.wakeLock.request("screen")}catch{}}
 async function startListen(){
@@ -515,7 +519,12 @@ async function startListen(){
   if(S.speakLive){me.out=new AudioContext();me.out.resume()}
   $("startBtn").textContent="停止";$("startBtn").classList.add("on");$("target").disabled=true;status("開啟麥克風…");
   clearTimeout(idleT);closeMic();
-  try{me.mic=await new Mic().open()}catch(e){if(L===me)stopListen();toast(e.message);return}
+  try{me.mic=await new Mic().open(6000)}
+  catch(e){
+    if(L!==me)return;
+    try{me.mic=await new Mic().open(6000)}catch(e2){stopListen();toast(e2.message.replace("請再按住說話一次","請再按一次「開始聆聽」"));return}
+  }
+  mark("麥克風");
   if(L!==me){me.mic.close();return}
   keepAwake();
   me.mic.onchunk=c=>{
@@ -524,7 +533,7 @@ async function startListen(){
     const pcm=toPCM(me.buf);me.buf=[];me.n=0;
     if(me.ready&&me.ws.readyState===1)me.ws.send(JSON.stringify({realtimeInput:{audio:{data:b64(new Uint8Array(pcm.buffer)),mimeType:"audio/pcm;rate=16000"}}}));
   };
-  me.tick=setInterval(()=>{if(!me.ready)return;const s=Math.floor((Date.now()-me.t0)/1000);status("聆聽中　"+Math.floor(s/60)+":"+String(s%60).padStart(2,"0"))},500);
+  me.tick=setInterval(()=>{const s=Math.floor((Date.now()-me.t0)/1000),tm=Math.floor(s/60)+":"+String(s%60).padStart(2,"0");status((me.ready?(me.heard?"聆聽中　":"已連線，等待說話…　"):(me.tries?"重新連線中…　":"連線中…　"))+tm)},500);
   connect();
 }
 function stopListen(){
@@ -533,7 +542,7 @@ function stopListen(){
   me.mic&&me.mic.close();me.ws&&me.ws.close();me.out&&me.out.close();
   if(wake){wake.release().catch(()=>{});wake=null}
   $("startBtn").textContent="開始聆聽";$("startBtn").classList.remove("on");$("target").disabled=false;
-  status(segs.length?"已停止。需要保留內容請按「存檔」。":"");
+  status((segs.length?"已停止。需要保留內容請按「存檔」。":"已停止。")+(me.marks&&me.marks.length?"（"+me.marks.join("、")+"）":""));
 }
 $("startBtn").onclick=()=>{if(L)stopListen();else{wakeAudio();startListen()}};
 for(const k in LANG)$("target").add(new Option(LANG[k].name,k));
