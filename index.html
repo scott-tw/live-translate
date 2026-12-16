@@ -158,7 +158,7 @@ const store={
   set(k,v){try{localStorage.setItem("interp."+k,JSON.stringify(v))}catch{}},
   del(k){try{localStorage.removeItem("interp."+k)}catch{}}
 };
-const S={key:store.get("key",""),gloss:store.get("gloss",""),quality:store.get("quality","flash"),size:store.get("size","1"),
+const S={key:store.get("key",""),gloss:store.get("gloss",""),quality:store.get("quality","lite"),size:store.get("size","1"),
   autoSpeak:store.get("autoSpeak",true),top:store.get("top","ja"),bot:store.get("bot","zh"),flip:store.get("flip",true),
   target:store.get("target","zh"),speakLive:false,models:store.get("models",null)};
 const turns=[], segs=[];
@@ -188,7 +188,9 @@ async function call(path,body,ms=30000){
     const j=await r.json().catch(()=>({}));
     if(!r.ok)throw apiError(r.status,j.error&&j.error.message);
     return j;
-  }catch(e){if(e.status)throw e;throw new Error("連不上 Google，請檢查網路後再試一次。")}
+  }catch(e){if(e.status)throw e;
+    if(ac.signal.aborted){const t=new Error("Google 回應太慢，這句沒有翻譯成功，請再說一次。");t.status="slow";throw t}
+    throw new Error(navigator.onLine===false?"手機目前沒有網路，請連上網路後再試。":"連不上 Google，請檢查網路後再試一次。")}
   finally{clearTimeout(tm)}
 }
 /* 從金鑰實際可用的清單挑最新型號，型號改名時不必改程式 */
@@ -417,12 +419,15 @@ async function translate(pcm,from,to){
       ...(noThink?{}:{thinkingConfig:{thinkingLevel:"low"}})}
   });
   const run=async k=>{
-    try{return await call(model(k)+":generateContent",body(),15000)}
-    catch(e){if(e.status===400&&/think/i.test(e.raw)&&!noThink){noThink=true;return call(model(k)+":generateContent",body(),15000)}throw e}
+    try{return await call(model(k)+":generateContent",body(),20000)}
+    catch(e){if(e.status===400&&/think/i.test(e.raw)&&!noThink){noThink=true;return call(model(k)+":generateContent",body(),20000)}throw e}
   };
   let j;
   try{j=await run(S.quality)}
-  catch(e){if([404,429,500,503].includes(e.status))j=await run(S.quality==="flash"?"lite":"flash");else throw e}
+  catch(e){
+    if([404,429,500,503].includes(e.status))j=await run(S.quality==="flash"?"lite":"flash");
+    else if(e.status==="slow"&&S.quality==="flash"){toast("Google 回應較慢，改用快速模式再試…",3000);j=await run("lite")}
+    else throw e}
   const txt=((j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts)||[]).filter(p=>!p.thought).map(p=>p.text||"").join("");
   try{const o=JSON.parse(txt);return{source:(o.source||"").trim(),translation:(o.translation||"").trim(),unclear:o.unclear}}
   catch{throw new Error("這句沒有翻譯成功，請再說一次。")}
