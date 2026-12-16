@@ -435,7 +435,7 @@ async function translate(pcm,from,to){
 
 /* ---------- 聆聽 ---------- */
 let L=null;           /* 目前的聆聽工作 */
-let variant=store.get("variant",0);
+
 function renderSeg(g){
   if(!g.el){
     g.el=document.createElement("div");g.el.className="seg";
@@ -472,8 +472,8 @@ function playPCM(data){
 function setupMsg(){
   const tr={inputAudioTranscription:{},outputAudioTranscription:{}};
   const gen={responseModalities:["AUDIO"],translationConfig:{targetLanguageCode:LANG[S.target].code,echoTargetLanguage:false}};
-  /* 逐字稿欄位的位置在不同版本文件中不一致，先試一種，不行自動換另一種 */
-  return variant?{setup:{model:model("live"),generationConfig:gen,...tr}}:{setup:{model:model("live"),generationConfig:{...gen,...tr}}};
+  /* 依 Live API 規格，逐字稿設定放在 setup 最外層，不能放進 generationConfig（放錯會被默默忽略，完全沒有字幕） */
+  return {setup:{model:model("live"),generationConfig:gen,...tr}};
 }
 function connect(){
   const me=L;if(!me)return;
@@ -481,12 +481,13 @@ function connect(){
   const ws=me.ws=new WebSocket("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key="+encodeURIComponent(S.key));
   ws.binaryType="arraybuffer";
   let ready=false,fall;
-  const go=sure=>{if(ready||L!==me||me.ws!==ws)return;ready=true;clearTimeout(fall);me.ready=true;me.okAt=Date.now();mark("連上 Google");if(sure){me.variantOK=true;store.set("variant",variant)}};
+  const go=sure=>{if(ready||L!==me||me.ws!==ws)return;ready=true;clearTimeout(fall);me.ready=true;me.okAt=Date.now();mark("連上 Google（"+String(model("live")).split("/").pop()+"）");};
   ws.onopen=()=>{ws.send(JSON.stringify(setupMsg()));fall=setTimeout(()=>go(false),3000)};
   ws.onmessage=e=>{
     if(L!==me)return;
     let m;try{m=JSON.parse(typeof e.data==="string"?e.data:new TextDecoder().decode(e.data))}catch{return}
     if(m.setupComplete)go(true);
+    me.got=(me.got||0)+1;
     if(m.goAway)ws.close();
     const c=m.serverContent;if(!c)return;
     if(!me.heard&&(c.inputTranscription||c.outputTranscription)){me.heard=true;mark("第一段字幕")}
@@ -501,8 +502,7 @@ function connect(){
     const why=e.reason||"";
     if(/api key/i.test(why)){stopListen();toast("金鑰無效，請到「設定」重新貼上。");return}
     if(/quota|exhausted|billing/i.test(why)){stopListen();toast("已達 Google 的用量上限，請稍後再試，或到 AI Studio 查看額度。");return}
-    if(e.code===1007&&!me.variantOK&&(me.flips||0)<2){me.flips=(me.flips||0)+1;variant=variant?0:1;store.set("variant",variant);mark("換連線格式");connect();return}
-    mark("斷線 "+e.code);
+        mark("斷線 "+e.code);
     if(me.okAt&&Date.now()-me.okAt>20000)me.tries=0;      /* 正常的連線時間到，直接接續 */
     if(me.tries++<4){status("重新連線中…");setTimeout(()=>{if(L===me)connect()},500*me.tries);return}
     stopListen();toast("即時翻譯連線中斷。"+(why?"Google 回報："+why.slice(0,160):"請檢查網路後再開始。"),10000);
@@ -515,7 +515,7 @@ let wake=null;
 async function keepAwake(){try{wake=await navigator.wakeLock.request("screen")}catch{}}
 async function startListen(){
   if(!S.key){openSettings("請先貼上 Gemini API 金鑰。");return}
-  const me=L={tries:0,t0:Date.now(),buf:[],n:0,gapT:0};
+  const me=L={sent:0,tries:0,t0:Date.now(),buf:[],n:0,gapT:0};
   if(S.speakLive){me.out=new AudioContext();me.out.resume()}
   $("startBtn").textContent="停止";$("startBtn").classList.add("on");$("target").disabled=true;status("開啟麥克風…");
   clearTimeout(idleT);closeMic();
@@ -531,7 +531,7 @@ async function startListen(){
     me.buf.push(c);me.n+=c.length;
     if(me.n<1600)return;                                   /* 每 0.1 秒送一次 */
     const pcm=toPCM(me.buf);me.buf=[];me.n=0;
-    if(me.ready&&me.ws.readyState===1)me.ws.send(JSON.stringify({realtimeInput:{audio:{data:b64(new Uint8Array(pcm.buffer)),mimeType:"audio/pcm;rate=16000"}}}));
+    if(me.ready&&me.ws.readyState===1&&++me.sent)me.ws.send(JSON.stringify({realtimeInput:{audio:{data:b64(new Uint8Array(pcm.buffer)),mimeType:"audio/pcm;rate=16000"}}}));
   };
   me.tick=setInterval(()=>{const s=Math.floor((Date.now()-me.t0)/1000),tm=Math.floor(s/60)+":"+String(s%60).padStart(2,"0");status((me.ready?(me.heard?"聆聽中　":"已連線，等待說話…　"):(me.tries?"重新連線中…　":"連線中…　"))+tm)},500);
   connect();
@@ -542,7 +542,7 @@ function stopListen(){
   me.mic&&me.mic.close();me.ws&&me.ws.close();me.out&&me.out.close();
   if(wake){wake.release().catch(()=>{});wake=null}
   $("startBtn").textContent="開始聆聽";$("startBtn").classList.remove("on");$("target").disabled=false;
-  status((segs.length?"已停止。需要保留內容請按「存檔」。":"已停止。")+(me.marks&&me.marks.length?"（"+me.marks.join("、")+"）":""));
+  status((segs.length?"已停止。需要保留內容請按「存檔」。":"已停止。")+(me.marks&&me.marks.length?"（"+me.marks.join("、")+"；送出 "+me.sent+"、收到 "+(me.got||0)+"）":""));
 }
 $("startBtn").onclick=()=>{if(L)stopListen();else{wakeAudio();startListen()}};
 for(const k in LANG)$("target").add(new Option(LANG[k].name,k));
@@ -598,6 +598,8 @@ document.addEventListener("visibilitychange",()=>{
   else if(L)keepAwake();
 });
 document.documentElement.style.setProperty("--fs",S.size);
+/* 每次開啟都在背景更新可用型號，Google 推出新版時自動換用 */
+if(S.key)detectModels().catch(()=>{});
 show(store.get("mode","talk")==="listen"?"listen":"talk");
 if(!S.key)openSettings("第一次使用，請先貼上金鑰。");
 </script>
