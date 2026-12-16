@@ -362,6 +362,44 @@ async function readyMic(){
 function parkMic(){clearTimeout(idleT);idleT=setTimeout(closeMic,60000)}
 function closeMic(){if(mic&&!rec){mic.close();mic=null}}
 let held=null;
+/* 對話模式的即時串流：按住時就把聲音送給即時翻譯，放開後幾乎立刻有結果。
+   串流沒有結果時，才退回「整段錄音再翻譯」的舊方法。 */
+function liveTalk(to){
+  const t={src:"",dst:"",ready:false,q:[],buf:[],n:0,last:0,closed:false};
+  if(!model("live"))return null;
+  let ws;
+  try{ws=t.ws=new WebSocket("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key="+encodeURIComponent(S.key))}catch{return null}
+  const sendPCM=pcm=>ws.send(JSON.stringify({realtimeInput:{audio:{data:b64(new Uint8Array(pcm.buffer)),mimeType:"audio/pcm;rate=16000"}}}));
+  ws.onopen=()=>ws.send(JSON.stringify({setup:{model:model("live"),
+    generationConfig:{responseModalities:["AUDIO"],translationConfig:{targetLanguageCode:LANG[to].code,echoTargetLanguage:false}},
+    inputAudioTranscription:{},outputAudioTranscription:{}}}));
+  ws.onmessage=e=>{
+    let m;try{m=JSON.parse(typeof e.data==="string"?e.data:new TextDecoder().decode(e.data))}catch{return}
+    if(m.setupComplete){t.ready=true;for(const p of t.q)sendPCM(p);t.q=[];if(t.ending)ws.send(JSON.stringify({realtimeInput:{audioStreamEnd:true}}))}
+    const c=m.serverContent;if(!c)return;
+    if(c.inputTranscription&&c.inputTranscription.text){t.src+=c.inputTranscription.text;t.last=Date.now()}
+    if(c.outputTranscription&&c.outputTranscription.text){t.dst+=c.outputTranscription.text;t.last=Date.now()}
+    if(c.turnComplete&&t.dst)t.turnDone=true;
+  };
+  ws.onclose=ws.onerror=()=>{t.closed=true};
+  t.push=c=>{
+    t.buf.push(c);t.n+=c.length;if(t.n<1600)return;
+    const pcm=toPCM(t.buf);t.buf=[];t.n=0;
+    if(t.ready&&ws.readyState===1)sendPCM(pcm);else t.q.push(pcm);
+  };
+  t.finish=async()=>{
+    if(t.n){const pcm=toPCM(t.buf);t.buf=[];t.n=0;if(t.ready&&ws.readyState===1)sendPCM(pcm);else t.q.push(pcm)}
+    t.ending=true;
+    if(t.ready&&ws.readyState===1)ws.send(JSON.stringify({realtimeInput:{audioStreamEnd:true}}));
+    const t0=Date.now();
+    /* 等到：Google 說這句完成，或譯文 1.2 秒沒有再增加，最多等 8 秒 */
+    while(!t.closed&&!t.turnDone&&Date.now()-t0<8000&&!(t.dst&&Date.now()-t.last>1200))await tick(100);
+    try{ws.close()}catch{}
+    return {source:t.src.trim(),translation:fixText(t.dst.trim())};
+  };
+  t.abort=()=>{try{ws.close()}catch{}};
+  return t;
+}
 async function press(side){
   if(busy||rec||held)return;
   if(!S.key){openSettings("請先貼上 Gemini API 金鑰。");return}
@@ -370,7 +408,9 @@ async function press(side){
   try{m=await readyMic()}catch(e){held=null;toast(e.message);return}
   if(held!==side){toast("麥克風已準備好，請再按住說話。",3000);parkMic();return}
   const r=rec={side,chunks:m.takePre(),t0:Date.now()};
-  m.onchunk=c=>r.chunks.push(c);
+  r.live=S.fast!==false?liveTalk(S[other(side)]):null;
+  if(r.live)for(const c of r.chunks)r.live.push(c);
+  m.onchunk=c=>{r.chunks.push(c);r.live&&r.live.push(c)};
   r.max=setTimeout(()=>release(side),60000);
   navigator.vibrate&&navigator.vibrate(25);
   buttons();
@@ -385,13 +425,15 @@ function release(side){
     const pcm=toPCM(r.chunks);
     let peak=0;for(let i=0;i<pcm.length;i+=4)peak=Math.max(peak,Math.abs(pcm[i]));
     const heldMs=Date.now()-r.t0-250;
-    if(heldMs<500){buttons();toast("按得太短了，請按住按鈕，說完再放開。",3000);return}
-    if(pcm.length<16000*.3){buttons();toast("按住時沒有收到麥克風的聲音。請再按住試一次；若仍不行，請到瀏覽器的網站設定確認麥克風已允許。",5000);return}
-    if(peak<250){buttons();toast("沒有收到聲音，請靠近一點再說一次。",4000);return}
+    if(heldMs<500){r.live&&r.live.abort();buttons();toast("按得太短了，請按住按鈕，說完再放開。",3000);return}
+    if(pcm.length<16000*.3){r.live&&r.live.abort();buttons();toast("按住時沒有收到麥克風的聲音。請再按住試一次；若仍不行，請到瀏覽器的網站設定確認麥克風已允許。",5000);return}
+    if(peak<250){r.live&&r.live.abort();buttons();toast("沒有收到聲音，請靠近一點再說一次。",4000);return}
     busy=true;buttons();
     const from=S[side],to=S[other(side)];
     try{
-      const o=await translate(pcm,from,to);
+      let o=null;
+      if(r.live){o=await r.live.finish();if(o.translation)o.unclear=false;else o=null}
+      if(!o)o=await translate(pcm,from,to);
       if(!o.source||!o.translation)toast("沒有聽到說話內容，請再說一次。",4000);
       else{
         turns.push({at:new Date(),from,to,unclear:!!o.unclear,text:{[from]:o.source,[to]:o.translation}});
