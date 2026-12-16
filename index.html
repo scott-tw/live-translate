@@ -527,13 +527,25 @@ async function startListen(){
   mark("麥克風");
   if(L!==me){me.mic.close();return}
   keepAwake();
-  me.mic.onchunk=c=>{
+  const onAudio=me.onAudio=c=>{
+    me.chunks=(me.chunks||0)+1;
     me.buf.push(c);me.n+=c.length;
     if(me.n<1600)return;                                   /* 每 0.1 秒送一次 */
     const pcm=toPCM(me.buf);me.buf=[];me.n=0;
     if(me.ready&&me.ws.readyState===1&&++me.sent)me.ws.send(JSON.stringify({realtimeInput:{audio:{data:b64(new Uint8Array(pcm.buffer)),mimeType:"audio/pcm;rate=16000"}}}));
   };
-  me.tick=setInterval(()=>{const s=Math.floor((Date.now()-me.t0)/1000),tm=Math.floor(s/60)+":"+String(s%60).padStart(2,"0");status((me.ready?(me.heard?"聆聽中　":"已連線，等待說話…　"):(me.tries?"重新連線中…　":"連線中…　"))+tm)},500);
+  me.mic.onchunk=onAudio;
+  me.tick=setInterval(()=>{
+    /* 看門狗：麥克風超過 1.5 秒沒送聲音，先喚醒，再不行就重開麥克風 */
+    const mm=me.mic,quiet=mm?Date.now()-mm.lastChunk:0;
+    if(mm&&!me.reopening&&quiet>1500){
+      if(AC&&AC.state!=="running"){AC.resume().catch(()=>{});if(!me.waked){me.waked=1;mark("錄音暫停("+AC.state+")")}}
+      if(quiet>3000){
+        me.reopening=true;mark("重開麥克風");mm.close();
+        new Mic().open(6000).then(nm=>{if(L!==me){nm.close();return}nm.onchunk=onAudio;me.mic=nm}).catch(e=>{if(L===me)status(e.message)}).finally(()=>{me.reopening=false});
+      }
+    }
+    const s=Math.floor((Date.now()-me.t0)/1000),tm=Math.floor(s/60)+":"+String(s%60).padStart(2,"0");status((me.mic&&Date.now()-me.mic.lastChunk>1500?"麥克風沒有聲音，請點一下畫面…　":me.ready?(me.heard?"聆聽中　":"已連線，等待說話…　"):(me.tries?"重新連線中…　":"連線中…　"))+tm)},500);
   connect();
 }
 function stopListen(){
@@ -542,7 +554,7 @@ function stopListen(){
   me.mic&&me.mic.close();me.ws&&me.ws.close();me.out&&me.out.close();
   if(wake){wake.release().catch(()=>{});wake=null}
   $("startBtn").textContent="開始聆聽";$("startBtn").classList.remove("on");$("target").disabled=false;
-  status((segs.length?"已停止。需要保留內容請按「存檔」。":"已停止。")+(me.marks&&me.marks.length?"（"+me.marks.join("、")+"；送出 "+me.sent+"、收到 "+(me.got||0)+"）":""));
+  status((segs.length?"已停止。需要保留內容請按「存檔」。":"已停止。")+(me.marks&&me.marks.length?"（"+me.marks.join("、")+"；麥克風 "+(me.chunks||0)+"、送出 "+me.sent+"、收到 "+(me.got||0)+"、錄音 "+(AC?AC.state:"無")+"）":""));
 }
 $("startBtn").onclick=()=>{if(L)stopListen();else{wakeAudio();startListen()}};
 for(const k in LANG)$("target").add(new Option(LANG[k].name,k));
